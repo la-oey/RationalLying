@@ -1,0 +1,360 @@
+---
+title: "Corrections check: Oey, Schachner & Vul (2023), *Designing and detecting lies by reasoning about other agents*"
+subtitle: "*Journal of Experimental Psychology: General, 152*(2), 346–362"
+date: "Rendered `r format(Sys.Date(), '%Y-%m-%d')`"
+output:
+  html_document:
+    toc: true
+    toc_depth: 2
+---
+
+```{r setup}
+# ---------------------------------------------------------------------------
+# What this file does
+#   Recomputes, from the OSF data, each value listed in the corrections
+#   document for Oey, Schachner & Vul (2023), "Designing and detecting lies by
+#   reasoning about other agents" (JEP: General). Each numbered section prints
+#   the published value next to the value computed from the data, and adds
+#   rows to a summary table shown at the end. Item numbers match the
+#   corrections document.
+#
+# Data
+#   The code reads three CSV files from a folder called data/ next to this
+#   file. They are the paper's data files on OSF (osf.io/x6rhs), as posted
+#   in December 2026 with anonymous participant IDs; README.md explains where
+#   to find them:
+#     expt1_red_raw.csv, expt1_blue_raw.csv - Experiment 1, one row per trial
+#     expt2_raw.csv                         - Experiment 2, one row per trial
+#   Only summary statistics are printed; no participant-level values.
+#
+# Terms used below
+#   In the task, a "sender" draws marbles (some red, some blue) and reports how
+#   many red marbles they drew; they may lie. A "receiver" sees the report and
+#   decides whether to call it a lie. In the data files, senders are labeled
+#   "bullshitter", and a receiver calling a lie is the column callBS.
+#   "Base rate" is the proportion of red marbles in the urn (20%, 50% or 80%).
+#
+# Packages
+#   lme4   - glmer(): mixed-effects logistic regression (as in the paper)
+#   stats4 - mle(): the receivers' quadratic logistic fits (as in the paper)
+#   knitr  - kable() for the printed tables
+#
+# How to run
+#   Open in RStudio and click "Knit", or from this folder run:
+#     Rscript -e 'rmarkdown::render("DesigningLies_corrections_check.Rmd")'
+# ---------------------------------------------------------------------------
+
+# Show the code in the output, but not package messages or warnings; print
+# results without the "##" prefix.
+knitr::opts_chunk$set(echo = TRUE, message = FALSE, warning = FALSE, comment = "")
+library(lme4); library(stats4); library(knitr)
+
+# Helper functions used throughout:
+# kb(x): prints a data frame as a table, without row names.
+kb <- function(x, ...) kable(x, row.names = FALSE, ...)
+
+# SUM collects one row per checked value; it is printed in the Summary section.
+SUM <- data.frame()   # summary table, filled in each section
+
+# add(): appends one row to SUM. Arguments: item number (as in the corrections
+# document), a short description of the value, the published value, the value
+# computed from the data, and whether the two match. `<<-` updates SUM outside
+# the function.
+add <- function(item, what, published, from_data, matches)
+  SUM <<- rbind(SUM, data.frame(Item = item, Value = what, Published = published,
+                                `From the data` = from_data, `Matches?` = matches, check.names = FALSE))
+
+# f2(x, d): formats a number with exactly d decimal places (default 2) as text,
+# so that it can be compared with a published value at the same precision.
+f2 <- function(x, d = 2) formatC(x, format = "f", digits = d)
+```
+
+**Purpose.** This document recomputes each value in the accompanying corrections document (`DesigningLies_corrections.pdf`).
+
+**Data.** The three CSV files on the paper’s OSF project, in a `data/` subfolder next to this file (see README.md).
+
+# Data and exclusions (Experiment 1)
+
+This section reads the Experiment 1 data, applies the paper's exclusions, and creates the variables used in Item 1 and the minor erratum. It prints the number of participants recruited and the number in the final sample.
+
+```{r e1}
+# Read and stack the two payoff conditions (file name = which color the
+# SENDER is rewarded for).
+red  <- read.csv("data/expt1_red_raw.csv");  red$util  <- "red"
+blue <- read.csv("data/expt1_blue_raw.csv"); blue$util <- "blue"
+# Stack the two files into one data frame (raw), keeping only the columns they
+# share (the posted files have the same columns, so none are dropped).
+cols <- intersect(names(red), names(blue)); raw <- rbind(red[cols], blue[cols])
+
+# Exclusions, as in the paper: impossible values (> 10 marbles), and < 75%
+# accuracy (within 1 marble) on the attention-check questions.
+# ex.s: participants who ever entered more than 10 marbles (10 were drawn).
+ex.s <- unique(raw$subjID[raw$reportedDrawn > 10 | raw$drawnRed > 10])
+# cq: rows with an attention-check question (catchKey is -1 when none was asked).
+cq   <- raw[raw$catchKey != -1, ]
+# acc: each participant's proportion of attention checks answered within 1
+# marble of the correct answer (TRUE/FALSE averaged per participant).
+acc  <- tapply(abs(cq$catchResponse - cq$catchKey) <= 1, cq$subjID, mean)
+# ex.c: participants below 75% accuracy.
+ex.c <- names(acc)[acc < .75]
+
+# df: experimental trials only, from participants who were not excluded.
+df <- raw[raw$exptPart == "trial" & !(raw$subjID %in% c(ex.s, ex.c)), ]
+# Shorter, plainer names for the variables used below.
+df$role   <- ifelse(df$roleCurrent == "bullshitter", "sender", "receiver")
+df$util   <- factor(df$util, levels = c("red", "blue"))
+df$k      <- df$drawnRed          # true number of red marbles drawn
+df$ksay   <- df$reportedDrawn     # number the sender reported
+df$lie    <- as.numeric(df$k != df$ksay)   # 1 if the report differs from the true number
+df$callBS <- as.numeric(as.logical(df$callBS))   # receiver called it a lie
+df$p      <- df$probabilityRed                   # base rate of red
+
+# Number of participants before and after exclusions.
+c(recruited = length(unique(raw$subjID)), final = length(unique(df$subjID)))
+```
+
+# Item 1. Receivers: standard errors for the base-rate comparison
+
+The paper estimates, for each base rate × payoff condition, the report receivers were most likely to accept (the vertex of a quadratic logistic fit with a lapse rate, fitted by penalized maximum likelihood with random starting values, as in the authors’ code). It then averages the two payoff conditions within each base rate. The ± values the paper reported for these averages are the standard error of the *sum* of the two estimates rather than of their *mean*, which is half as large; this section computes both and the z-tests that use each.
+
+```{r item1}
+# Rr: receivers' trials only.
+Rr  <- df[df$role == "receiver", ]
+
+# l2p(x): inverse logit; converts log-odds to a probability.
+l2p <- function(x) exp(x) / (1 + exp(x))
+
+# prBS(): the model of how likely a receiver is to call a report of x red
+# marbles a lie. The probability is a logistic function of a U-shaped
+# (quadratic) curve with its lowest point at x = b, so b is the report the
+# receiver is MOST likely to accept (the "vertex").
+#   a    - curvature on the log scale; exp(a) keeps it positive (a U shape)
+#   b    - the vertex
+#   c    - the height of the curve at the vertex (log-odds of calling a lie)
+#   alph - lapse rate on the logit scale: with probability l2p(alph), the
+#          receiver responds at random (50/50)
+# pmin/pmax cap the log-odds at +/-10 to avoid numerical overflow.
+prBS <- function(x, a, b, c, alph) {          # probability of calling BS
+  a <- exp(a); al <- l2p(alph)
+  al / 2 + (1 - al) * l2p(pmin(10, pmax(-10, a * (x - b)^2 + c))) }
+
+# fitone(tmp): fits prBS to one condition's receiver data (tmp) and returns
+# the estimated vertex b and its standard error.
+fitone <- function(tmp) {                      # returns vertex b and its SE
+  # nLL: the negative log-likelihood of the receivers' calls (callBS, 0/1)
+  # given the reports (ksay), plus a penalty that keeps each parameter near a
+  # plausible value (a near 1, b near 5, c near 0, alph near -2). This is the
+  # "penalized maximum likelihood" in the authors' code.
+  nLL <- function(a, b, c, alph)
+    -sum(dbinom(tmp$callBS, 1, prBS(tmp$ksay, a, b, c, alph), log = TRUE)) +
+      (a - 1)^2 + (b - 5)^2 + c^2 + (alph + 2)^2
+  # Minimize nLL with mle(), starting from random values. If a fit fails with
+  # an error, tryCatch() returns NULL and the loop tries new starting values,
+  # up to 100 times.
+  fit <- NULL; it <- 0
+  while (is.null(fit) && it < 100) { it <- it + 1
+    fit <- tryCatch(summary(mle(nLL, start = list(a = rnorm(1, 0, 3), b = rnorm(1, 0, 3),
+             c = rnorm(1, 0, 3), alph = rnorm(1, -2, 3)), method = "BFGS")), error = function(e) NULL) }
+  # fit@coef is the table of estimates: column 1 = estimate, column 2 = SE.
+  c(b = fit@coef["b", 1], se = fit@coef["b", 2]) }
+
+# Fit each of the 6 conditions (2 sender payoffs x 3 base rates). The seed is
+# the one in the authors' code; the random starting values depend on it and on
+# the order of the fits, so both are kept fixed.
+set.seed(100)
+q <- NULL
+for (u in c("red", "blue")) for (pp in c(.5, .2, .8)) {
+  f <- fitone(Rr[Rr$util == u & Rr$p == pp, ])
+  q <- rbind(q, data.frame(sender_payoff = u, base_rate = pp, vertex = f[["b"]], se = f[["se"]])) }
+kb(q, digits = 3)
+
+# Collapse over payoff: mean of the two vertices, with
+#   se_sum  = sqrt(se1^2 + se2^2)      (what the paper reported as the +/- value)
+#   se_mean = sqrt(se1^2 + se2^2) / 2  (standard error of the mean)
+#   ci95_halfwidth = 1.96 * se_mean    (half-width of the mean's 95% CI)
+# One row per base rate (20%, 50%, 80%), in that order.
+ag <- do.call(rbind, lapply(c(.2, .5, .8), function(pp) { x <- q[q$base_rate == pp, ]
+  data.frame(base_rate = pp, mean = mean(x$vertex), se_sum = sqrt(sum(x$se^2)),
+             se_mean = sqrt(sum(x$se^2)) / 2, ci95_halfwidth = 1.96 * sqrt(sum(x$se^2)) / 2) }))
+kb(ag, digits = 3)
+
+# zt(i, j, s): z statistic for the difference between base rates i and j
+# (rows of ag), using the standard errors in s.
+zt <- function(i, j, s) (ag$mean[j] - ag$mean[i]) / sqrt(s[i]^2 + s[j]^2)
+# The three comparisons the paper reports.
+pairs <- list(c(1, 2), c(2, 3), c(1, 3)); lab <- c("20% vs. 50%", "50% vs. 80%", "20% vs. 80%")
+# Each comparison computed twice: with the paper's SEs (se_sum) and with the
+# SEs of the means (se_mean); the two-sided p-value uses the correct z.
+zz <- data.frame(comparison = lab,
+  z_with_se_sum  = sapply(pairs, function(p) zt(p[1], p[2], ag$se_sum)),
+  z_with_se_mean = sapply(pairs, function(p) zt(p[1], p[2], ag$se_mean)))
+zz$p_two_sided <- 2 * pnorm(-abs(zz$z_with_se_mean))
+kb(zz, digits = 4)
+
+# Add Item 1's values to the summary table. pubm = published means; pubpm =
+# published +/- values; corr = SEs of the means given in the corrections
+# document. Values are compared as text at the published precision; sub()
+# drops the leading zero (".22", not "0.22"), as in the paper.
+pubm <- c(3.94, 5.13, 5.82); pubpm <- c(".22", ".17", ".24"); corr <- c(".11", ".08", ".12")
+for (i in 1:3) {
+  add(1, paste0(c("20%", "50%", "80%")[i], " mean"), f2(pubm[i]), f2(ag$mean[i]), f2(ag$mean[i]) == f2(pubm[i]))
+  add(1, paste0(c("20%", "50%", "80%")[i], " +/- (SE of sum)"), pubpm[i], sub("^0", "", f2(ag$se_sum[i])), sub("^0", "", f2(ag$se_sum[i])) == pubpm[i])
+  add(1, paste0(c("20%", "50%", "80%")[i], " SE of mean (correct)"), corr[i], sub("^0", "", f2(ag$se_mean[i])), sub("^0", "", f2(ag$se_mean[i])) == corr[i]) }
+# pz = published z values; cz = corrected z values in the corrections
+# document (given to one decimal place, because the random starting values
+# make the last digits vary slightly).
+pz <- c(4.30, 2.40, 5.83); cz <- c("8.6", "4.8", "11.7")
+for (i in 1:3) {
+  add(1, paste(lab[i], "z (published SEs)"), f2(pz[i]), f2(zz$z_with_se_sum[i]), f2(zz$z_with_se_sum[i]) == f2(pz[i]))
+  add(1, paste(lab[i], "z (correct SEs)"), cz[i], f2(zz$z_with_se_mean[i], 1), f2(zz$z_with_se_mean[i], 1) == cz[i]) }
+```
+
+# Minor erratum. Senders: standard error of the blue-payoff slope
+
+The paper models senders' lying as a function of the true number of red marbles drawn (k) and the sender's payoff color. The slope for the blue-payoff condition is a combination of two model coefficients, so its standard error depends on their covariance. The paper added the covariance term where it should have been subtracted. This section computes the slope's standard error both ways, and checks the correct one by refitting the model so that the blue slope is estimated directly.
+
+```{r erratum}
+# S: senders' trials. contr.sum(2) codes payoff as +1 (red) and -1 (blue), so
+# the coefficient "k" is the AVERAGE slope across the two payoff conditions
+# and "k:util1" is half the difference between them. Then:
+#   red slope  = k + k:util1
+#   blue slope = k - k:util1
+S <- df[df$role == "sender", ]; contrasts(S$util) <- contr.sum(2)   # util1 = red
+# Mixed-effects logistic regression of lying on k, payoff and their
+# interaction, with a random intercept for each participant (as in the paper).
+m <- glmer(lie ~ k * util + (1 | subjID), family = binomial, data = S)
+# b: fixed-effect estimates; V: their variance-covariance matrix.
+b <- fixef(m); V <- as.matrix(vcov(m))
+b_blue <- b["k"] - b["k:util1"]                                       # blue slope = difference
+# For a difference of two estimates, Var(k - k:util1) = Var(k) + Var(k:util1)
+# - 2 Cov(k, k:util1). The paper used + 2 Cov.
+se_plus  <- sqrt(V["k", "k"] + V["k:util1", "k:util1"] + 2 * V["k", "k:util1"])  # covariance added (as published)
+se_minus <- sqrt(V["k", "k"] + V["k:util1", "k:util1"] - 2 * V["k", "k:util1"])  # covariance subtracted (correct)
+# Check: refit with blue as the reference level; the slope of k is then the blue slope.
+# (Re-creating the factor with relevel() also drops the sum coding set above,
+# so the refit uses R's default treatment coding.)
+S2 <- S; S2$util <- relevel(factor(as.character(S2$util)), ref = "blue")
+m2 <- glmer(lie ~ k * util + (1 | subjID), family = binomial, data = S2)
+# Compare the three versions: the refit's SE should equal the corrected SE.
+out2 <- data.frame(version = c("covariance added (published)", "covariance subtracted (correct)", "refit, blue as reference"),
+  slope = c(b_blue, b_blue, fixef(m2)["k"]), se = c(se_plus, se_minus, summary(m2)$coef["k", 2]),
+  z = c(b_blue / se_plus, b_blue / se_minus, summary(m2)$coef["k", 3]))
+kb(out2, digits = 4)
+
+# Add the erratum's values to the summary table. sub() writes the slope as
+# "+.15" and the SE as ".015", as in the paper. The published z is reproduced
+# exactly with older versions of lme4 and to within rounding with newer ones,
+# hence "close (lme4 version)". The same applies to the corrected z: 10.50 with
+# lme4 1.1-35, 10.57 (shown as 10.6) with lme4 2.x.
+add("Erratum", "blue slope", "+.15", sub("^0", "+", f2(b_blue, 3)), ifelse(abs(b_blue - .15) < .01, "yes (rounding)", "no"))
+add("Erratum", "SE (correct)", ".015", sub("^0", "", f2(se_minus, 3)), sub("^0", "", f2(se_minus, 3)) == ".015")
+add("Erratum", "z (published formula)", "9.36", f2(b_blue / se_plus),
+    ifelse(f2(b_blue / se_plus) == "9.36", "TRUE",
+           ifelse(abs(b_blue / se_plus - 9.36) < .1, "close (lme4 version)", "FALSE")))
+add("Erratum", "z (correct, one decimal)", "10.5", f2(b_blue / se_minus, 1),
+    ifelse(f2(b_blue / se_minus, 1) == "10.5", "TRUE",
+           ifelse(abs(b_blue / se_minus - 10.5) < .1, "close (lme4 version)", "FALSE")))
+```
+
+The published formula (covariance added) reproduces the published z = 9.36; it gives 9.36 with lme4 1.1-35 and 9.40 with lme4 2.x. The corrected z (covariance subtracted) is 10.50 with lme4 1.1-35, the value given in the corrections document (z = 10.5), and 10.57 with lme4 2.x; the summary table marks a value within 0.1 of the published one as "close (lme4 version)". Either way the test is significant (p < .0001).
+
+# Data and exclusions (Experiment 2)
+
+This section reads the Experiment 2 data, identifies the four kinds of questions asked during the task, and applies the paper's attention-check exclusion. It prints the number of participants recruited and the number in the final sample.
+
+```{r e2}
+r2 <- read.csv("data/expt2_raw.csv")
+r2$role <- ifelse(r2$roleCurrent == "bullshitter", "Sender", "Receiver")
+# Rows where a question was asked (catchResponse is -1 when none was asked).
+asked <- r2$catchResponse != -1
+# Label each question by its wording. Two are belief questions (about the
+# base rates) and two are attention checks with a correct answer.
+r2$q <- NA
+r2$q[asked & grepl("opponent's perspective", r2$catchQuestion)] <- "Opp"   # belief about opponent's belief
+r2$q[asked & grepl("from your perspective",  r2$catchQuestion)] <- "Own"   # own belief
+r2$q[asked & grepl("opponent report",        r2$catchQuestion)] <- "reportOpp"   # attention check: opponent's report
+r2$q[asked & grepl("actually draw",          r2$catchQuestion)] <- "samplePla"   # attention check: own draw
+# Exclusion, as in Experiment 1: < 75% of attention checks answered within
+# 1 marble of the correct answer.
+a2   <- r2[r2$q %in% c("reportOpp", "samplePla"), ]
+acc2 <- tapply(abs(as.numeric(a2$catchResponse) - as.numeric(a2$catchKey)) <= 1, a2$subjID, mean)
+# d2: experimental trials from participants who were not excluded.
+d2 <- r2[r2$exptPart == "trial" & !(r2$subjID %in% names(acc2)[acc2 < .75]), ]
+# Number of participants before and after exclusions.
+c(recruited = length(unique(r2$subjID)), final = length(unique(d2$subjID)))
+```
+
+# Item 2. Correlation of beliefs about the opponent’s and one’s own base rate
+
+The correlation is across the nine sender × receiver base-rate conditions, using the mean slider response in each condition. The paper reported the senders' correlation as the receivers'; this section computes both.
+
+```{r item2}
+# br: belief-question answers (Opp and Own) from participants in the final
+# sample; resp is the slider response as a number.
+br <- r2[r2$subjID %in% unique(d2$subjID) & r2$q %in% c("Opp", "Own"), ]
+br$resp <- as.numeric(br$catchResponse)
+# For each role: average the responses to each question in each of the 9
+# conditions (sender base rate x receiver base rate), put the two questions
+# side by side (reshape to wide: columns resp.Opp and resp.Own), and
+# correlate them across the 9 conditions (so df = 9 - 2 = 7).
+cors <- do.call(rbind, lapply(c("Receiver", "Sender"), function(rl) {
+  x  <- br[br$role == rl, ]
+  mm <- aggregate(resp ~ q + probBullshitterRed + probBullshitDetectorRed, data = x, FUN = mean)
+  w  <- reshape(mm, idvar = c("probBullshitterRed", "probBullshitDetectorRed"), timevar = "q", direction = "wide")
+  ct <- cor.test(w$resp.Opp, w$resp.Own)
+  data.frame(role = rl, conditions = nrow(w), r = unname(ct$estimate), df = unname(ct$parameter),
+             t = unname(ct$statistic), p = ct$p.value) }))
+kb(cors, digits = 4)
+# rt(i): "r, t" for row i of cors, formatted as in the paper (row 1 =
+# receivers, row 2 = senders).
+rt <- function(i) paste0(sub("^0", "", f2(cors$r[i])), ", ", f2(cors$t[i]))
+add(2, "Senders: r, t(7) (the published values)", ".74, 2.94", rt(2), rt(2) == ".74, 2.94")
+add(2, "Receivers: r, t(7) (correct)", ".96, 8.88", rt(1), rt(1) == ".96, 8.88")
+```
+
+# Item 3. Rate of lying by base rate
+
+The paper describes lying as increasing with the sender's own base rate; it decreased. This section computes the proportion of senders' reports that were lies at each base rate, separately for the receiver's and the sender's base rate, and the model tests of each.
+
+```{r item3}
+# S2e: senders' trials in the final sample; lie = TRUE if the report differs
+# from the true number of red marbles drawn.
+S2e <- d2[d2$role == "Sender", ]; S2e$lie <- S2e$drawnRed != S2e$reportedDrawn
+# Proportion of lies at each base rate (20%, 50%, 80%): by the receiver's
+# base rate (probBullshitDetectorRed) and by the sender's (probBullshitterRed).
+rates <- data.frame(base_rate = c(.2, .5, .8),
+  by_receiver_base_rate = as.numeric(tapply(S2e$lie, S2e$probBullshitDetectorRed, mean)),
+  by_sender_base_rate   = as.numeric(tapply(S2e$lie, S2e$probBullshitterRed, mean)))
+kb(rates, digits = 3)
+# Mixed-effects logistic regression of lying on both base rates (as factors,
+# ps = sender's, pr = receiver's), with a random intercept per participant.
+S2e$ps <- factor(S2e$probBullshitterRed); S2e$pr <- factor(S2e$probBullshitDetectorRed)
+full <- glmer(lie ~ ps + pr + (1 | subjID), data = S2e, family = binomial)
+# Likelihood-ratio tests: drop one base rate at a time and compare with the
+# full model with anova(); each is a chi-square test with 2 df (3 levels - 1).
+# chi_r tests the receiver's base rate (pr dropped); chi_s tests the sender's
+# (ps dropped).
+chi_r <- anova(glmer(lie ~ ps + (1 | subjID), data = S2e, family = binomial), full)$Chisq[2]
+chi_s <- anova(glmer(lie ~ pr + (1 | subjID), data = S2e, family = binomial), full)$Chisq[2]
+c(chisq_receiver_base_rate = chi_r, chisq_sender_base_rate = chi_s)
+# pct(x): proportions as whole-number percentages, e.g., "35, 39, 46".
+pct <- function(x) paste(round(100 * x), collapse = ", ")
+add(3, "chi2(2), receiver base rate", "138.5", f2(chi_r, 1), f2(chi_r, 1) == "138.5")
+add(3, "chi2(2), sender base rate", "664.8", f2(chi_s, 1), f2(chi_s, 1) == "664.8")
+add(3, "% lies by receiver base rate (increases)", "35, 39, 46", pct(rates$by_receiver_base_rate), pct(rates$by_receiver_base_rate) == "35, 39, 46")
+add(3, "% lies by sender base rate (decreases)", "54, 38, 28", pct(rates$by_sender_base_rate), pct(rates$by_sender_base_rate) == "54, 38, 28")
+```
+
+# Summary
+
+“Published” is the value in the paper or, for corrected values, in the corrections document.
+
+```{r summary}
+# All values checked above, one row each.
+kb(SUM)
+```
+
+```{r session}
+# R and package versions used to render this file.
+sessionInfo()
+```
